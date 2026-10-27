@@ -1,0 +1,65 @@
+# Publish Test Results to Azure DevOps (POC)
+
+GitHub Action that parses TRX, JUnit, NUnit, xUnit, or CTest results and publishes
+them to Azure DevOps Test Plans using GitHub OIDC and an Entra application.
+
+This is the existing Publish Test Results POC, imported without implementation
+changes from `microsoft/azure-devops-github-action` commit
+`8b8e8a2db18cbb0c29fde4a453b067ac550826db`. It is not a production-readiness or
+security approval.
+
+## Usage
+
+The action lives at the repository root. Pin consumers to a reviewed commit SHA:
+
+```yaml
+permissions:
+  contents: read
+  id-token: write
+
+steps:
+  - uses: actions/checkout@v4
+    with:
+      persist-credentials: false
+  # Run your tests first to generate TestResults/*.trx.
+  - uses: microsoft/publish-test-result-action@REPLACE_WITH_REVIEWED_COMMIT_SHA
+    with:
+      results-dir: TestResults
+      pattern: '*.trx'
+      test-runner: VSTest
+      collection-url: ${{ vars.ADO_COLLECTION_URL }}
+      project: ${{ vars.ADO_PROJECT }}
+      client-id: ${{ vars.ADO_CLIENT_ID }}
+      tenant-id: ${{ vars.ADO_TENANT_ID }}
+```
+
+Set `dry-run: 'true'` to parse results without authenticating to Azure DevOps or
+publishing a run. The default is `false`.
+
+The consumer smoke test is in `microsoft/ado-gh-test-action-repo`. Pushes there
+generate TRX from two xUnit tests and invoke this action in dry-run mode. Manual
+runs can publish to an explicitly selected Azure DevOps organization and project.
+
+## Requirements
+
+- PowerShell 7 and .NET 10 or newer. The action installs .NET 10 when needed.
+- Network access to NuGet, GitHub OIDC, Entra ID, and Azure DevOps for publishing.
+- For live publishing, an Entra federated credential matching the **consumer**
+  repository and branch, plus Azure DevOps project permissions for the application's
+  service principal. No client secret or separate `azure/login` step is required.
+- While this repository is private, enable **Settings > Actions > General >
+  Access > Accessible from repositories in the 'microsoft' organization**.
+  Organization and consumer Actions policies must also allow this action.
+
+Moving the action to this repository does not change the consumer's OIDC identity.
+
+## Implementation
+
+`action.yml` restores and compiles `publish.cs` using
+`Microsoft.TeamFoundation.PublishTestResults@20.278.1-preview`. The optional
+`ta-package-version` input selects another concrete package version.
+
+The publisher creates build-less Azure DevOps test runs, records the GitHub run
+identity in their comments, and exposes `run-url`, `setup-seconds`, and
+`ta-package-version` outputs. Published test failures produce a workflow warning;
+the test step remains responsible for failing the job when tests fail.
