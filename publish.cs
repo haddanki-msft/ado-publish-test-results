@@ -108,8 +108,11 @@ async Task<int> RunAsync()
     {
         using var connection = new VssConnection(
             collectionUrl!,
-            new VssOAuthAccessTokenCredential(token),
-            new GitHubActionsHttpRequestSettings());
+            new GitHubActionsHttpMessageHandler(
+                new VssOAuthAccessTokenCredential(token),
+                VssClientHttpRequestSettings.Default.Clone(),
+                new HttpClientHandler()),
+            null);
         using var publisher = new TestRunPublisher(connection, trace);
         var publishStopwatch = Stopwatch.StartNew();
         var runs = await publisher.PublishTestRunDataAsync(
@@ -361,18 +364,23 @@ void AppendFile(string path, string content) =>
 string Env(string name, string fallback = "") =>
     Environment.GetEnvironmentVariable(name) is { Length: > 0 } value ? value : fallback;
 
-sealed class GitHubActionsHttpRequestSettings : VssHttpRequestSettings
+sealed class GitHubActionsHttpMessageHandler : VssHttpMessageHandler
 {
-    public GitHubActionsHttpRequestSettings()
-        : base(VssClientHttpRequestSettings.Default)
+    public GitHubActionsHttpMessageHandler(
+        VssCredentials credentials,
+        VssHttpRequestSettings settings,
+        HttpMessageHandler innerHandler)
+        : base(credentials, settings, innerHandler)
     {
     }
 
-    protected override bool ApplyTo(HttpRequestMessage request)
+    protected override Task<HttpResponseMessage> SendAsync(
+        HttpRequestMessage request,
+        CancellationToken cancellationToken)
     {
         request.Headers.Remove("X-Test-Publisher");
         request.Headers.Add("X-Test-Publisher", "GitHubActions");
-        return base.ApplyTo(request);
+        return base.SendAsync(request, cancellationToken);
     }
 }
 
