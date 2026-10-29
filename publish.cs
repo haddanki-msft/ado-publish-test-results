@@ -13,6 +13,7 @@ using System.Text;
 using System.Text.Json;
 using Microsoft.TeamFoundation.TestClient.PublishTestResults;
 using Microsoft.TeamFoundation.TestManagement.WebApi;
+using Microsoft.VisualStudio.Services.Common;
 using Microsoft.VisualStudio.Services.OAuth;
 using Microsoft.VisualStudio.Services.WebApi;
 
@@ -105,7 +106,10 @@ async Task<int> RunAsync()
     var exitCode = 0;
     if (!dryRun)
     {
-        var connection = new VssConnection(collectionUrl!, new VssOAuthAccessTokenCredential(token));
+        using var connection = new VssConnection(
+            collectionUrl!,
+            new VssOAuthAccessTokenCredential(token),
+            new GitHubActionsHttpRequestSettings());
         using var publisher = new TestRunPublisher(connection, trace);
         var publishStopwatch = Stopwatch.StartNew();
         var runs = await publisher.PublishTestRunDataAsync(
@@ -356,6 +360,21 @@ void AppendFile(string path, string content) =>
 
 string Env(string name, string fallback = "") =>
     Environment.GetEnvironmentVariable(name) is { Length: > 0 } value ? value : fallback;
+
+sealed class GitHubActionsHttpRequestSettings : VssHttpRequestSettings
+{
+    public GitHubActionsHttpRequestSettings()
+        : base(VssClientHttpRequestSettings.Default)
+    {
+    }
+
+    protected override bool ApplyTo(HttpRequestMessage request)
+    {
+        request.Headers.Remove("X-Test-Publisher");
+        request.Headers.Add("X-Test-Publisher", "GitHubActions");
+        return base.ApplyTo(request);
+    }
+}
 
 sealed record PublishedRun(
     int Id,
