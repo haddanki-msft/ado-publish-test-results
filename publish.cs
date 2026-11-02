@@ -13,7 +13,6 @@ using System.Text;
 using System.Text.Json;
 using Microsoft.TeamFoundation.TestClient.PublishTestResults;
 using Microsoft.TeamFoundation.TestManagement.WebApi;
-using Microsoft.VisualStudio.Services.Common;
 using Microsoft.VisualStudio.Services.OAuth;
 using Microsoft.VisualStudio.Services.WebApi;
 
@@ -106,13 +105,14 @@ async Task<int> RunAsync()
     var exitCode = 0;
     if (!dryRun)
     {
+        var settings = VssClientHttpRequestSettings.Default.Clone();
+        settings.UserAgent.Add(
+            new ProductInfoHeaderValue("GitHubActions-TestPublisher", "1.0"));
+
         using var connection = new VssConnection(
             collectionUrl!,
-            new GitHubActionsHttpMessageHandler(
-                new VssOAuthAccessTokenCredential(token),
-                VssClientHttpRequestSettings.Default.Clone(),
-                new HttpClientHandler()),
-            null);
+            new VssOAuthAccessTokenCredential(token),
+            settings);
         using var publisher = new TestRunPublisher(connection, trace);
         var publishStopwatch = Stopwatch.StartNew();
         var runs = await publisher.PublishTestRunDataAsync(
@@ -363,26 +363,6 @@ void AppendFile(string path, string content) =>
 
 string Env(string name, string fallback = "") =>
     Environment.GetEnvironmentVariable(name) is { Length: > 0 } value ? value : fallback;
-
-sealed class GitHubActionsHttpMessageHandler : VssHttpMessageHandler
-{
-    public GitHubActionsHttpMessageHandler(
-        VssCredentials credentials,
-        VssHttpRequestSettings settings,
-        HttpMessageHandler innerHandler)
-        : base(credentials, settings, innerHandler)
-    {
-    }
-
-    protected override Task<HttpResponseMessage> SendAsync(
-        HttpRequestMessage request,
-        CancellationToken cancellationToken)
-    {
-        request.Headers.Remove("X-Test-Publisher");
-        request.Headers.Add("X-Test-Publisher", "GitHubActions");
-        return base.SendAsync(request, cancellationToken);
-    }
-}
 
 sealed record PublishedRun(
     int Id,
