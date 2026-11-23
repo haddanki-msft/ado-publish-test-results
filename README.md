@@ -56,8 +56,8 @@ Moving the action to this repository does not change the consumer's OIDC identit
 ## Implementation
 
 `action.yml` restores and compiles `publish.cs` using
-`Microsoft.TeamFoundation.PublishTestResults@20.278.1-preview`. The optional
-`ta-package-version` input selects another concrete package version.
+`Microsoft.TeamFoundation.PublishTestResults@20.278.1-preview`, pinned in the
+`#:package` directive of `publish.cs`.
 
 The publisher creates build-less Azure DevOps test runs, records the GitHub run
 identity in their comments, and exposes `run-url` and `setup-seconds` outputs.

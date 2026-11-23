@@ -29,9 +29,6 @@ inputs:
   tenant-id:
     description: 'Entra tenant ID.'
     required: false
-  ta-package-version:
-    description: 'Microsoft.TeamFoundation.PublishTestResults NuGet version.'
-    default: '20.278.1-preview'
   dry-run:
     description: 'Parse only; do not call Azure DevOps.'
     default: 'false'
@@ -77,36 +74,13 @@ runs:
       shell: pwsh
       env:
         PTR_ACTION_PATH: ${{ github.action_path }}
-        PTR_TA_PACKAGE_VERSION: ${{ inputs.ta-package-version }}
         ACTIONS_ID_TOKEN_REQUEST_URL: ''
         ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''
         DOTNET_CLI_TELEMETRY_OPTOUT: '1'
         DOTNET_NOLOGO: '1'
       run: |
         $ErrorActionPreference = 'Stop'
-        $versionPattern = '^\d+(?:\.\d+){1,3}(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?(?:\+[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?$'
-        $packageVersion = $env:PTR_TA_PACKAGE_VERSION.Trim()
-        if ($packageVersion -notmatch $versionPattern) {
-          throw "Invalid ta-package-version '$packageVersion'. Use a concrete NuGet version such as '20.278.1-preview'."
-        }
-
-        $sourcePath = Join-Path $env:PTR_ACTION_PATH 'publish.cs'
-        $source = [IO.File]::ReadAllText($sourcePath)
-        $directivePattern = '(?m)^#:package Microsoft\.TeamFoundation\.PublishTestResults@[^\r\n]+'
-        if ([regex]::Matches($source, $directivePattern).Count -ne 1) {
-          throw 'Expected exactly one Ta package directive in publish.cs.'
-        }
-
-        $configuredSource = [regex]::Replace(
-          $source,
-          $directivePattern,
-          "#:package Microsoft.TeamFoundation.PublishTestResults@$packageVersion")
-        $workDirectory = Join-Path $env:RUNNER_TEMP "ado-publish-test-results/$packageVersion"
-        $scriptPath = Join-Path $workDirectory 'publish.cs'
-        [IO.Directory]::CreateDirectory($workDirectory) | Out-Null
-        [IO.File]::WriteAllText($scriptPath, $configuredSource, [Text.UTF8Encoding]::new($false))
-
-        Write-Host "[ptr] Requested Ta package version: $packageVersion"
+        $scriptPath = Join-Path $env:PTR_ACTION_PATH 'publish.cs'
         $stopwatch = [Diagnostics.Stopwatch]::StartNew()
         & dotnet build $scriptPath
         $buildExitCode = $LASTEXITCODE
