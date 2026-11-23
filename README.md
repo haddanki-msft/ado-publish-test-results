@@ -60,6 +60,6 @@ Moving the action to this repository does not change the consumer's OIDC identit
 `ta-package-version` input selects another concrete package version.
 
 The publisher creates build-less Azure DevOps test runs, records the GitHub run
-identity in their comments, and exposes `run-url`, `setup-seconds`, and
-`ta-package-version` outputs. Published test failures produce a workflow warning;
+identity in their comments, and exposes `run-url` and `setup-seconds` outputs.
+Published test failures produce a workflow warning;
 the test step remains responsible for failing the job when tests fail.

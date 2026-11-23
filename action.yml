@@ -42,9 +42,6 @@ outputs:
   setup-seconds:
     description: 'Seconds spent restoring the NuGet package and compiling.'
     value: ${{ steps.publish.outputs.setup-seconds }}
-  ta-package-version:
-    description: 'Ta NuGet package version resolved for this run.'
-    value: ${{ steps.publish.outputs.ta-package-version }}
 runs:
   using: 'composite'
   steps:
