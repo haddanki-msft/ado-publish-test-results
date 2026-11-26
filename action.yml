@@ -112,8 +112,9 @@ runs:
         DOTNET_CLI_TELEMETRY_OPTOUT: '1'
         DOTNET_NOLOGO: '1'
       run: |
-        & dotnet run --no-build $env:PTR_SCRIPT_PATH
+        & dotnet run --no-build --file $env:PTR_SCRIPT_PATH
         $publisherExitCode = $LASTEXITCODE
+        # Exit 2 means publishing succeeded but tests failed; the test step owns job failure.
         if ($publisherExitCode -eq 2) {
           exit 0
         }
