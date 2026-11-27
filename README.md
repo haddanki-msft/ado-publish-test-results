@@ -21,8 +21,14 @@ steps:
   - uses: actions/checkout@v4
     with:
       persist-credentials: false
-  # Run your tests first to generate TestResults/*.trx.
+  - uses: actions/setup-dotnet@v4
+    with:
+      dotnet-version: '10.0.x'
+  - name: Run tests
+    id: tests
+    run: dotnet test --logger trx --results-directory TestResults
   - uses: microsoft/publish-test-result-action@REPLACE_WITH_REVIEWED_COMMIT_SHA
+    if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
     with:
       results-dir: TestResults
       pattern: '*.trx'
@@ -36,9 +42,10 @@ steps:
 Set `dry-run: 'true'` to parse results without authenticating to Azure DevOps or
 publishing a run. The default is `false`.
 
-The consumer smoke test is in `microsoft/ado-gh-test-action-repo`. Pushes there
-generate TRX from two xUnit tests and invoke this action in dry-run mode. Manual
-runs can publish to an explicitly selected Azure DevOps organization and project.
+See the complete [sample consumer workflow](https://github.com/microsoft/ado-gh-test-action-repo/blob/main/.github/workflows/verify-publish-test-results.yml)
+for test execution, OIDC permissions, and publishing configuration. It generates
+TRX from two xUnit tests and publishes to its configured Azure DevOps organization
+and project on pushes to `main` or manual runs on `main`; it is not a dry-run.
 
 ## Requirements
 
@@ -56,10 +63,14 @@ Moving the action to this repository does not change the consumer's OIDC identit
 ## Implementation
 
 `action.yml` restores and compiles `publish.cs` using
-`Microsoft.TeamFoundation.PublishTestResults@20.278.1-preview`. The optional
-`ta-package-version` input selects another concrete package version.
+`Microsoft.TeamFoundation.PublishTestResults@20.278.1-preview`, pinned in the
+`#:package` directive of `publish.cs`.
 
 The publisher creates build-less Azure DevOps test runs, records the GitHub run
-identity in their comments, and exposes `run-url`, `setup-seconds`, and
-`ta-package-version` outputs. Published test failures produce a workflow warning;
-the test step remains responsible for failing the job when tests fail.
+identity in their comments, and exposes `run-url` and `setup-seconds` outputs.
+The publisher returns exit code `2` when publishing succeeds but the published
+results contain failed tests. The action maps this to success and emits a workflow
+warning: the test step remains responsible for failing the job when tests fail.
+Other nonzero publisher exit codes still fail the action. The usage example runs
+the publisher even after a test failure, unless the workflow was cancelled or the
+test step was skipped.
