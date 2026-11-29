@@ -74,3 +74,6 @@ warning: the test step remains responsible for failing the job when tests fail.
 Other nonzero publisher exit codes still fail the action. The usage example runs
 the publisher even after a test failure, unless the workflow was cancelled or the
 test step was skipped.
+
+Ta library warnings and errors appear as GitHub workflow annotations. An
+annotation alone does not change the action's exit status.
