@@ -1,54 +1,79 @@
-# Publish Test Results to Azure DevOps (staging)
+# Publish Test Results to Azure DevOps (POC)
 
-GitHub Action that publishes test results from a GitHub runner to Azure DevOps Test Plans.
-It reuses the Azure DevOps PublishTestResults library (Ta) from NuGet, so parsing and upload
-match the Azure Pipelines task.
+GitHub Action that parses TRX, JUnit, NUnit, xUnit, or CTest results and publishes
+them to Azure DevOps Test Plans using GitHub OIDC and an Entra application.
 
-> Staging repo for the POC. The production home will be a `microsoft/` repo after OSS approval.
-
-## Latest-package POC
-
-This POC defaults to `Microsoft.TeamFoundation.PublishTestResults` `20.278.1-preview`, the latest
-publicly installable version on nuget.org when this POC was published. The newer listed
-`20.279.0-preview` cannot currently restore because its pinned
-`Microsoft.VisualStudio.Services.BlobStore.Client` dependency is not publicly available.
-
-The default is pinned so action runs remain reproducible. Consumers can test a newer concrete
-version with the `ta-package-version` input. The resolved assembly version is printed in the log
-and exposed as the `ta-package-version` action output. Update the action's default only after the
-new version passes Windows, Linux, and macOS compatibility runs.
+This is the existing Publish Test Results POC, imported without implementation
+changes from `microsoft/azure-devops-github-action` commit
+`8b8e8a2db18cbb0c29fde4a453b067ac550826db`. It is not a production-readiness or
+security approval.
 
 ## Usage
 
+The action lives at the repository root. Pin consumers to a reviewed commit SHA:
+
 ```yaml
 permissions:
-  id-token: write   # GitHub OIDC -> Entra token for Azure DevOps
   contents: read
+  id-token: write
 
 steps:
-  - uses: haddanki-msft/ado-publish-test-results@v0.1.0
+  - uses: actions/checkout@v4
+    with:
+      persist-credentials: false
+  - uses: actions/setup-dotnet@v4
+    with:
+      dotnet-version: '10.0.x'
+  - name: Run tests
+    id: tests
+    run: dotnet test --logger trx --results-directory TestResults
+  - uses: microsoft/publish-test-result-action@REPLACE_WITH_REVIEWED_COMMIT_SHA
+    if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
     with:
       results-dir: TestResults
-      pattern: '*.trx'          # or TEST-*.xml with test-runner: JUnit
-      test-runner: VSTest       # VSTest | JUnit | NUnit | XUnit | CTest
-      collection-url: https://dev.azure.com/<org>
-      project: <project>
-      client-id: <entra-app-client-id>
-      tenant-id: <entra-tenant-id>
-      ta-package-version: 20.278.1-preview # optional; defaults to latest validated version
+      pattern: '*.trx'
+      test-runner: VSTest
+      collection-url: ${{ vars.ADO_COLLECTION_URL }}
+      project: ${{ vars.ADO_PROJECT }}
+      client-id: ${{ vars.ADO_CLIENT_ID }}
+      tenant-id: ${{ vars.ADO_TENANT_ID }}
 ```
 
-## How it works
+Set `dry-run: 'true'` to parse results without authenticating to Azure DevOps or
+publishing a run. The default is `false`.
 
-1. The composite `action.yml` uses an installed .NET 10-or-newer SDK, or installs .NET 10 with `actions/setup-dotnet` when needed.
-2. It restores the Ta NuGet package and compiles `publish.cs`.
-3. `publish.cs` exchanges the GitHub OIDC assertion with Entra for an Azure DevOps token.
-4. `publish.cs` parses the files with Ta and publishes a build-less test run.
-5. The run is marked with `TestRunSystem=GitHubActions` and a `source=GitHubActions; repo=...; runId=...` comment.
-6. The run link is written to the job summary and to the `run-url` output.
+See the complete [sample consumer workflow](https://github.com/microsoft/ado-gh-test-action-repo/blob/main/.github/workflows/verify-publish-test-results.yml)
+for test execution, OIDC permissions, and publishing configuration. It generates
+TRX from two xUnit tests and publishes to its configured Azure DevOps organization
+and project on pushes to `main` or manual runs on `main`; it is not a dry-run.
 
 ## Requirements
 
-- PowerShell 7 and either a .NET 10-or-newer SDK or a runner supported by `actions/setup-dotnet`.
-- Network access to nuget.org and to Azure DevOps.
-- An Entra app with a federated credential for your repo, added to the Azure DevOps org with Test Plans write access.
+- PowerShell 7 and .NET 10 or newer. The action installs .NET 10 when needed.
+- Network access to NuGet, GitHub OIDC, Entra ID, and Azure DevOps for publishing.
+- For live publishing, an Entra federated credential matching the **consumer**
+  repository and branch, plus Azure DevOps project permissions for the application's
+  service principal. No client secret or separate `azure/login` step is required.
+- While this repository is private, enable **Settings > Actions > General >
+  Access > Accessible from repositories in the 'microsoft' organization**.
+  Organization and consumer Actions policies must also allow this action.
+
+Moving the action to this repository does not change the consumer's OIDC identity.
+
+## Implementation
+
+`action.yml` restores and compiles `publish.cs` using
+`Microsoft.TeamFoundation.PublishTestResults@20.278.1-preview`, pinned in the
+`#:package` directive of `publish.cs`.
+
+The publisher creates build-less Azure DevOps test runs, records the GitHub run
+identity in their comments, and exposes `run-url` and `setup-seconds` outputs.
+The publisher returns exit code `2` when publishing succeeds but the published
+results contain failed tests. The action maps this to success and emits a workflow
+warning: the test step remains responsible for failing the job when tests fail.
+Other nonzero publisher exit codes still fail the action. The usage example runs
+the publisher even after a test failure, unless the workflow was cancelled or the
+test step was skipped.
+
+Ta library warnings and errors appear as GitHub workflow annotations. An
+annotation alone does not change the action's exit status.
