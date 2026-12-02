@@ -109,6 +109,7 @@ runs:
         PTR_CLIENT_ID: ${{ inputs.client-id }}
         PTR_TENANT_ID: ${{ inputs.tenant-id }}
         PTR_DRY_RUN: ${{ inputs.dry-run }}
+        PTR_ACTION_REF: ${{ github.action_ref }}
         DOTNET_CLI_TELEMETRY_OPTOUT: '1'
         DOTNET_NOLOGO: '1'
       run: |

@@ -13,6 +13,7 @@ using System.Text;
 using System.Text.Json;
 using Microsoft.TeamFoundation.TestClient.PublishTestResults;
 using Microsoft.TeamFoundation.TestManagement.WebApi;
+using Microsoft.VisualStudio.Services.Common;
 using Microsoft.VisualStudio.Services.OAuth;
 using Microsoft.VisualStudio.Services.WebApi;
 
@@ -109,10 +110,16 @@ async Task<int> RunAsync()
         settings.UserAgent.Add(
             new ProductInfoHeaderValue("GitHubActions-TestPublisher", "1.0"));
 
+        var handlers = new List<DelegatingHandler>();
+        if (Env("PTR_ACTION_REF") is { Length: > 0 } actionRef)
+        {
+            handlers.Add(new ActionRefHandler(actionRef));
+        }
+
         using var connection = new VssConnection(
             collectionUrl!,
-            new VssOAuthAccessTokenCredential(token),
-            settings);
+            new VssHttpMessageHandler(new VssOAuthAccessTokenCredential(token), settings),
+            handlers);
         using var publisher = new TestRunPublisher(connection, trace);
         var publishStopwatch = Stopwatch.StartNew();
         var runs = await publisher.PublishTestRunDataAsync(
@@ -372,3 +379,13 @@ sealed record PublishedRun(
     int NotApplicableTests,
     string Comment,
     string Url);
+
+sealed class ActionRefHandler(string actionRef) : DelegatingHandler
+{
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        request.Headers.Remove("X-TCM-Action-Ref");
+        request.Headers.TryAddWithoutValidation("X-TCM-Action-Ref", actionRef);
+        return base.SendAsync(request, cancellationToken);
+    }
+}
