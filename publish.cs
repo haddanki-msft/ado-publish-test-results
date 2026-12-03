@@ -16,6 +16,10 @@ using Microsoft.TeamFoundation.TestManagement.WebApi;
 using Microsoft.VisualStudio.Services.OAuth;
 using Microsoft.VisualStudio.Services.WebApi;
 
+// Sent to Azure DevOps in the User-Agent so the service can reject outdated versions.
+// Increase it with every change consumers should move to.
+const string ActionVersion = "1.1";
+
 try
 {
     return await RunAsync();
@@ -107,7 +111,7 @@ async Task<int> RunAsync()
     {
         var settings = VssClientHttpRequestSettings.Default.Clone();
         settings.UserAgent.Add(
-            new ProductInfoHeaderValue("GitHubActions-TestPublisher", "1.0"));
+            new ProductInfoHeaderValue("GitHubActions-TestPublisher", ActionVersion));
 
         using var connection = new VssConnection(
             collectionUrl!,
