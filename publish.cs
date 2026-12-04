@@ -6,6 +6,7 @@
 #:property SatelliteResourceLanguages=en
 
 using System.Diagnostics;
+using System.Globalization;
 using System.Net.Http.Headers;
 using System.Reflection;
 using System.Runtime.InteropServices;
@@ -23,7 +24,7 @@ try
 }
 catch (Exception exception)
 {
-    WriteWorkflowCommand("error", exception.Message);
+    WorkflowCommand.Write("error", exception.Message);
     Console.Error.WriteLine($"error: {exception.Message}");
     return 1;
 }
@@ -56,7 +57,7 @@ async Task<int> RunAsync()
         {
             token = await GetAdoTokenAsync(Env("PTR_CLIENT_ID"), Env("PTR_TENANT_ID"));
         }
-        WriteWorkflowCommand("add-mask", token);
+        WorkflowCommand.Write("add-mask", token);
     }
 
     var processingStopwatch = Stopwatch.StartNew();
@@ -67,7 +68,7 @@ async Task<int> RunAsync()
         ?? "unknown";
     Console.Error.WriteLine($"[ptr] Ta package version: {taPackageVersion}");
 
-    var trace = new ConsoleTraceListener(useErrorStream: true);
+    using var trace = new GitHubTraceListener();
     var files = Directory.Exists(resultsDir)
         ? Directory.EnumerateFiles(resultsDir, pattern, SearchOption.AllDirectories)
             .Select(Path.GetFullPath)
@@ -184,7 +185,7 @@ async Task<int> RunAsync()
 
     if (exitCode == 2)
     {
-        WriteWorkflowCommand("warning", "Published run contains failed tests.");
+        WorkflowCommand.Write("warning", "Published run contains failed tests.");
     }
     return exitCode;
 }
@@ -353,14 +354,6 @@ void WriteOutput(string name, string value)
         $"{name}<<{delimiter}{Environment.NewLine}{value}{Environment.NewLine}{delimiter}{Environment.NewLine}");
 }
 
-void WriteWorkflowCommand(string command, string message) =>
-    Console.WriteLine($"::{command}::{EscapeWorkflowData(message)}");
-
-string EscapeWorkflowData(string value) =>
-    value.Replace("%", "%25", StringComparison.Ordinal)
-        .Replace("\r", "%0D", StringComparison.Ordinal)
-        .Replace("\n", "%0A", StringComparison.Ordinal);
-
 string OneLine(string value) =>
     value.Replace("\r", " ", StringComparison.Ordinal)
         .Replace("\n", " ", StringComparison.Ordinal);
@@ -370,6 +363,47 @@ void AppendFile(string path, string content) =>
 
 string Env(string name, string fallback = "") =>
     Environment.GetEnvironmentVariable(name) is { Length: > 0 } value ? value : fallback;
+
+sealed class GitHubTraceListener : ConsoleTraceListener
+{
+    public GitHubTraceListener() : base(useErrorStream: true) { }
+
+    public override void TraceEvent(TraceEventCache? eventCache, string source, TraceEventType eventType, int id, string? message)
+    {
+        if (eventType is TraceEventType.Warning or TraceEventType.Error or TraceEventType.Critical)
+        {
+            WorkflowCommand.Write(eventType == TraceEventType.Warning ? "warning" : "error", message ?? string.Empty);
+        }
+        else
+        {
+            base.TraceEvent(eventCache, source, eventType, id, message);
+        }
+    }
+
+    public override void TraceEvent(TraceEventCache? eventCache, string source, TraceEventType eventType, int id, string? format, params object?[]? args)
+    {
+        if (eventType is TraceEventType.Warning or TraceEventType.Error or TraceEventType.Critical)
+        {
+            var message = args is null ? format : string.Format(CultureInfo.InvariantCulture, format ?? string.Empty, args);
+            TraceEvent(eventCache, source, eventType, id, message);
+        }
+        else
+        {
+            base.TraceEvent(eventCache, source, eventType, id, format, args);
+        }
+    }
+}
+
+static class WorkflowCommand
+{
+    public static void Write(string command, string message)
+    {
+        var escaped = message.Replace("%", "%25", StringComparison.Ordinal)
+            .Replace("\r", "%0D", StringComparison.Ordinal)
+            .Replace("\n", "%0A", StringComparison.Ordinal);
+        Console.WriteLine($"::{command}::{escaped}");
+    }
+}
 
 sealed record PublishedRun(
     int Id,
