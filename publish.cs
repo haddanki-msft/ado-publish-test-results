@@ -35,6 +35,8 @@ catch (Exception exception)
 
 async Task<int> RunAsync()
 {
+    await EnforceVersionPolicyAsync();
+
     var resultsDir = Path.GetFullPath(Env("PTR_RESULTS_DIR", "."));
     var pattern = Env("PTR_PATTERN", "*.trx");
     var runner = NormalizeRunner(Env("PTR_TEST_RUNNER", "VSTest"));
@@ -260,6 +262,64 @@ async Task<string> GetAdoTokenAsync(string clientId, string tenantId)
         throw new InvalidOperationException("Entra token response did not contain an access token.");
     }
     return tokenElement.GetString()!;
+}
+
+// Pinned commits stay downloadable forever, so each version checks a policy file on the
+// action repository's default branch and refuses to run once it is no longer supported.
+async Task EnforceVersionPolicyAsync()
+{
+    var repository = Env("PTR_ACTION_REPOSITORY");
+    if (repository.Length == 0)
+    {
+        return;
+    }
+
+    var policyUrl = $"https://raw.githubusercontent.com/{repository}/HEAD/version-policy.json";
+    JsonDocument policy;
+    try
+    {
+        using var httpClient = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+        using var response = await httpClient.GetAsync(policyUrl);
+        if (response.StatusCode == System.Net.HttpStatusCode.NotFound)
+        {
+            return;
+        }
+
+        response.EnsureSuccessStatusCode();
+        policy = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+    }
+    catch (Exception exception) when (exception is HttpRequestException or TaskCanceledException or JsonException)
+    {
+        WorkflowCommand.Write("warning", $"Could not check the action version policy at {policyUrl}: {exception.Message}");
+        return;
+    }
+
+    using (policy)
+    {
+        var root = policy.RootElement;
+        var guidance = root.TryGetProperty("message", out var message) && message.ValueKind == JsonValueKind.String
+            ? $" {message.GetString()}"
+            : string.Empty;
+
+        if (root.TryGetProperty("minimumVersion", out var minimum)
+            && Version.TryParse(minimum.GetString(), out var minimumVersion)
+            && Version.Parse(ActionVersion) < minimumVersion)
+        {
+            throw new InvalidOperationException(
+                $"Action version {ActionVersion} is no longer supported (minimum {minimumVersion}). Pin a newer commit SHA of {repository}.{guidance}");
+        }
+
+        var actionRef = Env("PTR_ACTION_REF");
+        if (actionRef.Length > 0
+            && root.TryGetProperty("blockedRefs", out var blockedRefs)
+            && blockedRefs.ValueKind == JsonValueKind.Array
+            && blockedRefs.EnumerateArray().Any(blocked =>
+                string.Equals(blocked.GetString(), actionRef, StringComparison.OrdinalIgnoreCase)))
+        {
+            throw new InvalidOperationException(
+                $"Action ref {actionRef} is blocked. Pin a newer commit SHA of {repository}.{guidance}");
+        }
+    }
 }
 
 string NormalizeRunner(string value) =>

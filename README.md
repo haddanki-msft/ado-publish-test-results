@@ -60,6 +60,28 @@ and project on pushes to `main` or manual runs on `main`; it is not a dry-run.
 
 Moving the action to this repository does not change the consumer's OIDC identity.
 
+## Retiring old versions
+
+Consumers pin a commit SHA, and GitHub keeps every commit downloadable, so old
+versions cannot be removed. Instead, each run reads `version-policy.json` from this
+repository's default branch and fails before publishing when it is unsupported:
+
+```json
+{
+  "minimumVersion": "1.1",
+  "blockedRefs": [],
+  "message": "Optional text appended to the error."
+}
+```
+
+- `minimumVersion` is compared with `ActionVersion` in `publish.cs`. Increase
+  `ActionVersion` with every release, then raise `minimumVersion` to retire older ones.
+- `blockedRefs` lists exact commit SHAs (or refs) to block regardless of version.
+- The check only exists in versions that contain it. If the file is missing, the
+  run continues; if it cannot be fetched, the run warns and continues.
+- `raw.githubusercontent.com` caches files for up to a few minutes, so changes are
+  not immediate.
+
 ## Implementation
 
 `action.yml` restores and compiles `publish.cs` using
