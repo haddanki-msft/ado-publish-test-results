@@ -1,1 +1,5 @@
-{"minimumVersion":"1.2","blockedRefs":[],"message":"Temporary test policy."}
+{
+  "minimumVersion": "1.1",
+  "blockedRefs": [],
+  "message": "See https://github.com/haddanki-msft/ado-publish-test-results for the latest supported commit."
+}
