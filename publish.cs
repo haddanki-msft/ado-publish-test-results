@@ -1,12 +1,16 @@
 // Latest publicly installable Ta prerelease. A newer listed package is not usable because
 // its pinned BlobStore dependency has not been published.
 #:package Microsoft.TeamFoundation.PublishTestResults@20.278.1-preview
+// Ta resolves 9.0.10 transitively, which is affected by GHSA-846f-f764-76mx and GHSA-2fmv-rv2c-59x7.
+#:package System.Security.Cryptography.Pkcs@9.0.21
 #:property PublishAot=false
 #:property RollForward=Major
 #:property SatelliteResourceLanguages=en
+#:property TreatWarningsAsErrors=false
 
 using System.Diagnostics;
 using System.Globalization;
+using System.Net;
 using System.Net.Http.Headers;
 using System.Reflection;
 using System.Runtime.InteropServices;
@@ -17,80 +21,90 @@ using Microsoft.TeamFoundation.TestManagement.WebApi;
 using Microsoft.VisualStudio.Services.OAuth;
 using Microsoft.VisualStudio.Services.WebApi;
 
-// Sent to Azure DevOps in the User-Agent so the service can reject outdated versions.
+// Sent to Azure DevOps in the User-Agent and checked against version-policy.json.
 // Increase it with every change consumers should move to.
-const string ActionVersion = "1.1";
+const string ActionVersion = "1.2";
+const string AdoResource = "499b84ac-1321-427f-aa17-267ca6975798";
+const int ExitTestFailures = 2;
+
+using var cancellation = new CancellationTokenSource();
+using var sigint = PosixSignalRegistration.Create(PosixSignal.SIGINT, Cancel);
+using var sigterm = PosixSignalRegistration.Create(PosixSignal.SIGTERM, Cancel);
 
 try
 {
-    return await RunAsync();
+    return await RunAsync(cancellation.Token);
+}
+catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+{
+    WorkflowCommand.Write("error", "Publishing was cancelled.");
+    return 1;
 }
 catch (Exception exception)
 {
     WorkflowCommand.Write("error", exception.Message);
-    Console.Error.WriteLine($"error: {exception.Message}");
+    if (Env("RUNNER_DEBUG") == "1")
+    {
+        Console.Error.WriteLine(exception);
+    }
     return 1;
 }
 
-async Task<int> RunAsync()
+void Cancel(PosixSignalContext context)
 {
-    await EnforceVersionPolicyAsync();
+    context.Cancel = true;
+    cancellation.Cancel();
+}
 
-    var resultsDir = Path.GetFullPath(Env("PTR_RESULTS_DIR", "."));
-    var pattern = Env("PTR_PATTERN", "*.trx");
-    var runner = NormalizeRunner(Env("PTR_TEST_RUNNER", "VSTest"));
-    if (!bool.TryParse(Env("PTR_DRY_RUN", "false"), out var dryRun))
-    {
-        throw new ArgumentException("dry-run must be 'true' or 'false'.");
-    }
+async Task<int> RunAsync(CancellationToken cancellationToken)
+{
+    await EnforceVersionPolicyAsync(cancellationToken);
 
-    var runName = Env("PTR_RUN_TITLE", $"GitHub {Env("GITHUB_REPOSITORY", "local")} run {Env("GITHUB_RUN_ID", "0")}");
-    var setupSeconds = Env("PTR_SETUP_SECONDS", "0.0");
+    var options = Options.Read();
     var token = Env("ADO_ACCESS_TOKEN");
-    Uri? collectionUrl = null;
-    var project = Env("PTR_PROJECT");
-
-    if (!dryRun)
+    if (!options.DryRun)
     {
-        collectionUrl = ValidateCollectionUrl(Env("PTR_COLLECTION_URL"));
-        if (string.IsNullOrWhiteSpace(project))
+        if (token.Length > 0)
         {
-            throw new ArgumentException("project is required unless dry-run is true.");
+            Log("Using the access token from ADO_ACCESS_TOKEN.");
         }
-
-        if (string.IsNullOrEmpty(token))
+        else
         {
-            token = await GetAdoTokenAsync(Env("PTR_CLIENT_ID"), Env("PTR_TENANT_ID"));
+            token = await GetAdoTokenAsync(options.ClientId, options.TenantId, cancellationToken);
         }
         WorkflowCommand.Write("add-mask", token);
     }
 
-    var processingStopwatch = Stopwatch.StartNew();
-    var taAssembly = typeof(TestRunPublisher).Assembly;
-    var taPackageVersion =
-        taAssembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion
-        ?? taAssembly.GetName().Version?.ToString()
-        ?? "unknown";
-    Console.Error.WriteLine($"[ptr] Ta package version: {taPackageVersion}");
+    var stopwatch = Stopwatch.StartNew();
+    var taPackageVersion = GetTaPackageVersion();
+    Log($"Action version {ActionVersion}; Ta package {taPackageVersion}.");
 
-    using var trace = new GitHubTraceListener();
-    var files = Directory.Exists(resultsDir)
-        ? Directory.EnumerateFiles(resultsDir, pattern, SearchOption.AllDirectories)
-            .Select(Path.GetFullPath)
-            .OrderBy(file => file, StringComparer.Ordinal)
-            .ToList()
-        : [];
+    var files = FindResultFiles(options.ResultsDir, options.Pattern);
     if (files.Count == 0)
     {
-        throw new FileNotFoundException($"No files matched '{pattern}' under '{resultsDir}'.");
+        var message = $"No files matched '{options.Pattern}' under '{options.ResultsDir}'.";
+        switch (options.IfNoFilesFound)
+        {
+            case "error":
+                throw new FileNotFoundException(message);
+            case "warn":
+                WorkflowCommand.Write("warning", message);
+                break;
+            default:
+                Log(message);
+                break;
+        }
+        WriteOutput("setup-seconds", options.SetupSeconds);
+        return 0;
     }
-    Console.Error.WriteLine($"[ptr] {files.Count} {runner} file(s) found.");
+    Log($"{files.Count} {options.Runner} file(s) found.");
 
-    // GitHub has no ADO build: buildId 0 keeps the run build-less. Platform and configuration must
-    // stay empty because ADO rejects them without a build ID.
-    const string testRunSystem = "GitHubActions";
-    var context = new TestRunContext(null, null, null, 0, null, null, null, runName, testRunSystem);
-    ITestResultParser parser = runner switch
+    using var trace = new GitHubTraceListener();
+
+    // GitHub has no Azure DevOps build: buildId 0 keeps the run build-less. Platform and
+    // configuration must stay empty because Azure DevOps rejects them without a build ID.
+    var context = new TestRunContext(null, null, null, 0, null, null, null, options.RunTitle, "GitHubActions");
+    ITestResultParser parser = options.Runner switch
     {
         "VSTest" => new TrxResultParser(trace),
         "JUnit" => new JUnitResultParser(trace),
@@ -103,163 +117,166 @@ async Task<int> RunAsync()
     var runData = parser.ParseTestResultFiles(context, files)?.GetTestRunData();
     if (runData is null || runData.Count == 0)
     {
-        throw new InvalidOperationException("The parser returned no test run data.");
+        throw new InvalidOperationException("The parser returned no test run data. Check that test-runner matches the result file format.");
     }
     var parsed = runData.Sum(data => data.TestResults?.Count ?? 0);
-    Console.Error.WriteLine($"[ptr] parsed {parsed} result(s).");
+    Log($"Parsed {parsed} result(s).");
 
-    var publishedRuns = new List<PublishedRun>();
-    var exitCode = 0;
-    if (!dryRun)
-    {
-        var settings = VssClientHttpRequestSettings.Default.Clone();
-        settings.UserAgent.Add(
-            new ProductInfoHeaderValue("GitHubActions-TestPublisher", ActionVersion));
+    var publishedRuns = options.DryRun
+        ? []
+        : await PublishAsync(options, token, context, runData, trace, cancellationToken);
 
-        using var connection = new VssConnection(
-            collectionUrl!,
-            new VssOAuthAccessTokenCredential(token),
-            settings);
-        using var publisher = new TestRunPublisher(connection, trace);
-        var publishStopwatch = Stopwatch.StartNew();
-        var runs = await publisher.PublishTestRunDataAsync(
-            context,
-            project,
-            runData,
-            new PublishOptions { IsAddTestRunAttachments = true },
-            CancellationToken.None);
-        Console.Error.WriteLine($"[ptr] published {runs?.Count ?? 0} run(s) in {publishStopwatch.Elapsed.TotalSeconds:F1}s.");
-        if (runs is null || runs.Count == 0)
+    stopwatch.Stop();
+    var processingLabel = options.DryRun ? "parse" : "parse + publish";
+    Log($"{processingLabel} took {stopwatch.Elapsed.TotalSeconds:F1}s.");
+
+    var hasFailures = publishedRuns.Any(run => run.TotalTests != run.PassedTests + run.NotApplicableTests);
+    Console.WriteLine(JsonSerializer.Serialize(
+        new
         {
-            throw new InvalidOperationException("No test run was published.");
-        }
+            actionVersion = ActionVersion,
+            runName = options.RunTitle,
+            runner = options.Runner,
+            taPackageVersion,
+            parsedResults = parsed,
+            dryRun = options.DryRun,
+            runs = publishedRuns,
+            hasFailures,
+        },
+        new JsonSerializerOptions { WriteIndented = true }));
 
-        var client = connection.GetClient<TestManagementHttpClient>();
-        var origin = BuildOrigin();
-        foreach (var run in runs)
-        {
-            // RunCreateModel.Comment is read-only in Ta, so stamp the GitHub identity after creation.
-            await client.UpdateTestRunAsync(new RunUpdateModel(comment: origin), project, run.Id);
-            var published = await client.GetTestRunByIdAsync(project, run.Id);
-            var url = $"{collectionUrl!.AbsoluteUri.TrimEnd('/')}/{Uri.EscapeDataString(project)}/_testManagement/runs?runId={published.Id}&_a=runCharts";
-            publishedRuns.Add(new PublishedRun(
-                published.Id,
-                published.State,
-                published.TotalTests,
-                published.PassedTests,
-                published.NotApplicableTests,
-                published.Comment,
-                url));
-            if (published.TotalTests != published.PassedTests + published.NotApplicableTests)
-            {
-                exitCode = 2;
-            }
-        }
-    }
-
-    processingStopwatch.Stop();
-    var processingLabel = dryRun ? "parse" : "parse + publish";
-    var processingSeconds = processingStopwatch.Elapsed.TotalSeconds;
-    Console.Error.WriteLine($"[ptr] {processingLabel} took {processingSeconds:F1}s");
-
-    var summary = new
-    {
-        runName,
-        runner,
-        taPackageVersion,
-        parsedResults = parsed,
-        dryRun,
-        runs = publishedRuns,
-        hasFailures = exitCode == 2,
-    };
-    Console.WriteLine(JsonSerializer.Serialize(summary, new JsonSerializerOptions { WriteIndented = true }));
-
-    WriteOutput("setup-seconds", setupSeconds);
-    WriteOutput("ta-package-version", taPackageVersion);
+    WriteOutput("setup-seconds", options.SetupSeconds);
     if (publishedRuns.Count > 0)
     {
+        WriteOutput("run-id", publishedRuns[0].Id.ToString(CultureInfo.InvariantCulture));
         WriteOutput("run-url", publishedRuns[0].Url);
     }
-    WriteSummary(runner, parsed, taPackageVersion, setupSeconds, processingLabel, processingSeconds, publishedRuns);
+    WriteSummary(options, parsed, taPackageVersion, processingLabel, stopwatch.Elapsed.TotalSeconds, publishedRuns);
 
-    if (exitCode == 2)
+    if (hasFailures)
     {
-        WorkflowCommand.Write("warning", "Published run contains failed tests.");
+        WorkflowCommand.Write("warning", "The published Azure DevOps run contains failed tests.");
+        return ExitTestFailures;
     }
-    return exitCode;
+    return 0;
 }
 
-async Task<string> GetAdoTokenAsync(string clientId, string tenantId)
+async Task<List<PublishedRun>> PublishAsync(
+    Options options,
+    string token,
+    TestRunContext context,
+    IList<TestRunData> runData,
+    GitHubTraceListener trace,
+    CancellationToken cancellationToken)
 {
-    if (!Guid.TryParse(clientId, out _))
+    var settings = VssClientHttpRequestSettings.Default.Clone();
+    settings.UserAgent.Add(new ProductInfoHeaderValue("GitHubActions-TestPublisher", ActionVersion));
+
+    using var connection = new VssConnection(options.CollectionUrl!, new VssOAuthAccessTokenCredential(token), settings);
+    using var publisher = new TestRunPublisher(connection, trace);
+    var stopwatch = Stopwatch.StartNew();
+    var runs = await publisher.PublishTestRunDataAsync(
+        context,
+        options.Project,
+        runData,
+        new PublishOptions { IsAddTestRunAttachments = true },
+        cancellationToken);
+    Log($"Published {runs?.Count ?? 0} run(s) in {stopwatch.Elapsed.TotalSeconds:F1}s.");
+    if (runs is null || runs.Count == 0)
     {
-        throw new ArgumentException("client-id must be a valid Entra application ID.");
-    }
-    if (!Guid.TryParse(tenantId, out _))
-    {
-        throw new ArgumentException("tenant-id must be a valid Entra tenant ID.");
+        throw new InvalidOperationException("Azure DevOps did not create a test run.");
     }
 
+    var client = connection.GetClient<TestManagementHttpClient>();
+    var origin = BuildOrigin();
+    var publishedRuns = new List<PublishedRun>();
+    foreach (var run in runs)
+    {
+        // RunCreateModel.Comment is read-only in Ta, so the GitHub identity is stamped after creation.
+        // The run already exists at this point, so a failure here must not fail the step.
+        try
+        {
+            await client.UpdateTestRunAsync(new RunUpdateModel(comment: origin), options.Project, run.Id, cancellationToken: cancellationToken);
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            WorkflowCommand.Write("warning", $"Run {run.Id} was published, but recording its GitHub origin failed: {exception.Message}");
+        }
+
+        var published = await client.GetTestRunByIdAsync(options.Project, run.Id, cancellationToken: cancellationToken);
+        var url = $"{options.CollectionUrl!.AbsoluteUri.TrimEnd('/')}/{Uri.EscapeDataString(options.Project)}/_testManagement/runs?runId={published.Id}&_a=runCharts";
+        publishedRuns.Add(new PublishedRun(
+            published.Id,
+            published.State,
+            published.TotalTests,
+            published.PassedTests,
+            published.NotApplicableTests,
+            url));
+    }
+    return publishedRuns;
+}
+
+async Task<string> GetAdoTokenAsync(string clientId, string tenantId, CancellationToken cancellationToken)
+{
     var requestUrl = Env("ACTIONS_ID_TOKEN_REQUEST_URL");
     var requestToken = Env("ACTIONS_ID_TOKEN_REQUEST_TOKEN");
-    if (string.IsNullOrEmpty(requestUrl) || string.IsNullOrEmpty(requestToken))
+    if (requestUrl.Length == 0 || requestToken.Length == 0)
     {
-        throw new InvalidOperationException("OIDC is unavailable. Add 'permissions: id-token: write' to the job.");
+        throw new InvalidOperationException("GitHub OIDC is unavailable. Add 'permissions: id-token: write' to the job.");
     }
 
     using var httpClient = new HttpClient { Timeout = TimeSpan.FromSeconds(60) };
     var separator = requestUrl.Contains('?', StringComparison.Ordinal) ? '&' : '?';
-    using var oidcRequest = new HttpRequestMessage(
-        HttpMethod.Get,
-        $"{requestUrl}{separator}audience={Uri.EscapeDataString("api://AzureADTokenExchange")}");
-    oidcRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", requestToken);
-    using var oidcResponse = await httpClient.SendAsync(oidcRequest);
+    var oidcUrl = $"{requestUrl}{separator}audience={Uri.EscapeDataString("api://AzureADTokenExchange")}";
+    using var oidcResponse = await SendWithRetryAsync(
+        httpClient,
+        () =>
+        {
+            var request = new HttpRequestMessage(HttpMethod.Get, oidcUrl);
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", requestToken);
+            return request;
+        },
+        "GitHub OIDC token request",
+        cancellationToken);
     if (!oidcResponse.IsSuccessStatusCode)
     {
         throw new InvalidOperationException($"GitHub OIDC token request failed with HTTP {(int)oidcResponse.StatusCode}.");
     }
 
-    using var oidcJson = JsonDocument.Parse(await oidcResponse.Content.ReadAsStreamAsync());
-    if (!oidcJson.RootElement.TryGetProperty("value", out var assertionElement)
-        || string.IsNullOrWhiteSpace(assertionElement.GetString()))
-    {
-        throw new InvalidOperationException("GitHub OIDC token response did not contain an assertion.");
-    }
+    var assertion = await ReadJsonStringAsync(oidcResponse, "value", cancellationToken)
+        ?? throw new InvalidOperationException("The GitHub OIDC token response did not contain a token.");
 
-    const string adoResource = "499b84ac-1321-427f-aa17-267ca6975798";
-    using var tokenRequest = new HttpRequestMessage(
-        HttpMethod.Post,
-        $"https://login.microsoftonline.com/{tenantId}/oauth2/v2.0/token")
-    {
-        Content = new FormUrlEncodedContent(new Dictionary<string, string>
+    var tokenUrl = $"https://login.microsoftonline.com/{tenantId}/oauth2/v2.0/token";
+    using var tokenResponse = await SendWithRetryAsync(
+        httpClient,
+        () => new HttpRequestMessage(HttpMethod.Post, tokenUrl)
         {
-            ["client_id"] = clientId,
-            ["scope"] = $"{adoResource}/.default",
-            ["grant_type"] = "client_credentials",
-            ["client_assertion_type"] = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
-            ["client_assertion"] = assertionElement.GetString()!,
-        }),
-    };
-    using var tokenResponse = await httpClient.SendAsync(tokenRequest);
-    using var tokenJson = JsonDocument.Parse(await tokenResponse.Content.ReadAsStreamAsync());
+            Content = new FormUrlEncodedContent(new Dictionary<string, string>
+            {
+                ["client_id"] = clientId,
+                ["scope"] = $"{AdoResource}/.default",
+                ["grant_type"] = "client_credentials",
+                ["client_assertion_type"] = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+                ["client_assertion"] = assertion,
+            }),
+        },
+        "Entra token exchange",
+        cancellationToken);
     if (!tokenResponse.IsSuccessStatusCode)
     {
-        var detail = tokenJson.RootElement.TryGetProperty("error_description", out var error)
-            ? OneLine(error.GetString() ?? string.Empty)
-            : $"HTTP {(int)tokenResponse.StatusCode}";
-        throw new InvalidOperationException($"Entra token exchange failed: {detail}");
+        var detail = await ReadJsonStringAsync(tokenResponse, "error_description", cancellationToken);
+        throw new InvalidOperationException(
+            $"Entra token exchange failed: {(detail is null ? $"HTTP {(int)tokenResponse.StatusCode}" : OneLine(detail))}");
     }
-    if (!tokenJson.RootElement.TryGetProperty("access_token", out var tokenElement)
-        || string.IsNullOrWhiteSpace(tokenElement.GetString()))
-    {
-        throw new InvalidOperationException("Entra token response did not contain an access token.");
-    }
-    return tokenElement.GetString()!;
+
+    return await ReadJsonStringAsync(tokenResponse, "access_token", cancellationToken)
+        ?? throw new InvalidOperationException("The Entra token response did not contain an access token.");
 }
 
 // Pinned commits stay downloadable forever, so each version checks a policy file on the
 // action repository's default branch and refuses to run once it is no longer supported.
-async Task EnforceVersionPolicyAsync()
+// The check fails open: an unreachable or malformed policy only produces a warning.
+async Task EnforceVersionPolicyAsync(CancellationToken cancellationToken)
 {
     var repository = Env("PTR_ACTION_REPOSITORY");
     if (repository.Length == 0)
@@ -272,16 +289,18 @@ async Task EnforceVersionPolicyAsync()
     try
     {
         using var httpClient = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
-        using var response = await httpClient.GetAsync(policyUrl);
-        if (response.StatusCode == System.Net.HttpStatusCode.NotFound)
+        using var response = await httpClient.GetAsync(policyUrl, cancellationToken);
+        if (response.StatusCode == HttpStatusCode.NotFound)
         {
             return;
         }
 
         response.EnsureSuccessStatusCode();
-        policy = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        policy = JsonDocument.Parse(await response.Content.ReadAsStringAsync(cancellationToken));
     }
-    catch (Exception exception) when (exception is HttpRequestException or TaskCanceledException or JsonException)
+    catch (Exception exception) when (
+        exception is HttpRequestException or JsonException
+        || (exception is TaskCanceledException && !cancellationToken.IsCancellationRequested))
     {
         WorkflowCommand.Write("warning", $"Could not check the action version policy at {policyUrl}: {exception.Message}");
         return;
@@ -295,6 +314,7 @@ async Task EnforceVersionPolicyAsync()
             : string.Empty;
 
         if (root.TryGetProperty("minimumVersion", out var minimum)
+            && minimum.ValueKind == JsonValueKind.String
             && Version.TryParse(minimum.GetString(), out var minimumVersion)
             && Version.Parse(ActionVersion) < minimumVersion)
         {
@@ -307,7 +327,8 @@ async Task EnforceVersionPolicyAsync()
             && root.TryGetProperty("blockedRefs", out var blockedRefs)
             && blockedRefs.ValueKind == JsonValueKind.Array
             && blockedRefs.EnumerateArray().Any(blocked =>
-                string.Equals(blocked.GetString(), actionRef, StringComparison.OrdinalIgnoreCase)))
+                blocked.ValueKind == JsonValueKind.String
+                && string.Equals(blocked.GetString(), actionRef, StringComparison.OrdinalIgnoreCase)))
         {
             throw new InvalidOperationException(
                 $"Action ref {actionRef} is blocked. Pin a newer commit SHA of {repository}.{guidance}");
@@ -315,42 +336,74 @@ async Task EnforceVersionPolicyAsync()
     }
 }
 
-string NormalizeRunner(string value) =>
-    value.ToUpperInvariant() switch
-    {
-        "VSTEST" => "VSTest",
-        "JUNIT" => "JUnit",
-        "NUNIT" => "NUnit",
-        "XUNIT" => "XUnit",
-        "CTEST" => "CTest",
-        _ => throw new ArgumentException($"Unsupported test runner '{value}'."),
-    };
-
-Uri ValidateCollectionUrl(string value)
+// Retries network failures, timeouts, HTTP 429 and HTTP 5xx with exponential backoff.
+async Task<HttpResponseMessage> SendWithRetryAsync(
+    HttpClient httpClient,
+    Func<HttpRequestMessage> createRequest,
+    string operation,
+    CancellationToken cancellationToken)
 {
-    if (!Uri.TryCreate(value, UriKind.Absolute, out var uri)
-        || uri.Scheme != Uri.UriSchemeHttps
-        || !string.IsNullOrEmpty(uri.UserInfo)
-        || !uri.IsDefaultPort)
+    const int maxAttempts = 3;
+    for (var attempt = 1; ; attempt++)
     {
-        throw new ArgumentException("collection-url must be an Azure DevOps Services HTTPS URL without user information or a custom port.");
+        using var request = createRequest();
+        try
+        {
+            var response = await httpClient.SendAsync(request, cancellationToken);
+            var transient = response.StatusCode == HttpStatusCode.TooManyRequests || (int)response.StatusCode >= 500;
+            if (!transient || attempt == maxAttempts)
+            {
+                return response;
+            }
+            Log($"{operation} returned HTTP {(int)response.StatusCode}; retrying ({attempt}/{maxAttempts - 1}).");
+            response.Dispose();
+        }
+        catch (Exception exception) when (
+            attempt < maxAttempts
+            && !cancellationToken.IsCancellationRequested
+            && exception is HttpRequestException or TaskCanceledException)
+        {
+            Log($"{operation} failed: {exception.Message}; retrying ({attempt}/{maxAttempts - 1}).");
+        }
+        await Task.Delay(TimeSpan.FromSeconds(Math.Pow(2, attempt)), cancellationToken);
     }
-
-    var host = uri.DnsSafeHost;
-    const string legacySuffix = ".visualstudio.com";
-    var isDevAzure = host.Equals("dev.azure.com", StringComparison.OrdinalIgnoreCase);
-    var isLegacyAzureDevOps =
-        host.EndsWith(legacySuffix, StringComparison.OrdinalIgnoreCase)
-        && host.Length > legacySuffix.Length
-        && !host[..^legacySuffix.Length].Contains('.', StringComparison.Ordinal);
-    if (!isDevAzure && !isLegacyAzureDevOps)
-    {
-        throw new ArgumentException("collection-url host must be dev.azure.com or <organization>.visualstudio.com.");
-    }
-    return uri;
 }
 
-string BuildOrigin()
+static async Task<string?> ReadJsonStringAsync(HttpResponseMessage response, string property, CancellationToken cancellationToken)
+{
+    try
+    {
+        using var json = await JsonDocument.ParseAsync(await response.Content.ReadAsStreamAsync(cancellationToken), cancellationToken: cancellationToken);
+        return json.RootElement.ValueKind == JsonValueKind.Object
+            && json.RootElement.TryGetProperty(property, out var value)
+            && value.ValueKind == JsonValueKind.String
+            && !string.IsNullOrWhiteSpace(value.GetString())
+                ? value.GetString()
+                : null;
+    }
+    catch (JsonException)
+    {
+        return null;
+    }
+}
+
+static List<string> FindResultFiles(string resultsDir, string pattern) =>
+    Directory.Exists(resultsDir)
+        ? Directory.EnumerateFiles(resultsDir, pattern, SearchOption.AllDirectories)
+            .Select(Path.GetFullPath)
+            .OrderBy(file => file, StringComparer.Ordinal)
+            .ToList()
+        : [];
+
+static string GetTaPackageVersion()
+{
+    var assembly = typeof(TestRunPublisher).Assembly;
+    return assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion
+        ?? assembly.GetName().Version?.ToString()
+        ?? "unknown";
+}
+
+static string BuildOrigin()
 {
     var server = Env("GITHUB_SERVER_URL", "https://github.com");
     var repo = Env("GITHUB_REPOSITORY", "local");
@@ -369,17 +422,16 @@ string BuildOrigin()
         $"url={server}/{repo}/actions/runs/{runId}");
 }
 
-void WriteSummary(
-    string runner,
+static void WriteSummary(
+    Options options,
     int parsed,
     string packageVersion,
-    string setupSeconds,
     string processingLabel,
     double processingSeconds,
     IReadOnlyList<PublishedRun> runs)
 {
     var summaryPath = Env("GITHUB_STEP_SUMMARY");
-    if (string.IsNullOrEmpty(summaryPath))
+    if (summaryPath.Length == 0)
     {
         return;
     }
@@ -387,39 +439,157 @@ void WriteSummary(
     var lines = new List<string>
     {
         "### Publish Test Results to Azure DevOps",
+        $"- Action version: {ActionVersion}; Ta NuGet package: {OneLine(packageVersion)}",
         $"- Runner: {OneLine(Env("RUNNER_OS", Environment.OSVersion.Platform.ToString()))}-{OneLine(Env("RUNNER_ARCH", RuntimeInformation.ProcessArchitecture.ToString()))}",
-        $"- Ta NuGet package: {OneLine(packageVersion)}",
-        $"- Parsed results: {parsed} ({OneLine(runner)})",
-        $"- NuGet restore + compile: {OneLine(setupSeconds)}s; {processingLabel}: {processingSeconds:F1}s",
+        $"- Parsed results: {parsed} ({options.Runner}){(options.DryRun ? " — dry run, nothing published" : string.Empty)}",
+        $"- Restore + compile: {OneLine(options.SetupSeconds)}s; {processingLabel}: {processingSeconds:F1}s",
     };
     lines.AddRange(runs.Select(run =>
-        $"- ADO run [{run.Id}]({run.Url}): {OneLine(run.State)}, {run.PassedTests}/{run.TotalTests} passed"));
+        $"- Azure DevOps run [{run.Id}]({run.Url}): {OneLine(run.State)}, {run.PassedTests}/{run.TotalTests} passed"));
     AppendFile(summaryPath, string.Join(Environment.NewLine, lines) + Environment.NewLine);
 }
 
-void WriteOutput(string name, string value)
+static void WriteOutput(string name, string value)
 {
     var outputPath = Env("GITHUB_OUTPUT");
-    if (string.IsNullOrEmpty(outputPath))
+    if (outputPath.Length == 0)
     {
         return;
     }
 
     var delimiter = $"ptr_{Guid.NewGuid():N}";
-    AppendFile(
-        outputPath,
-        $"{name}<<{delimiter}{Environment.NewLine}{value}{Environment.NewLine}{delimiter}{Environment.NewLine}");
+    AppendFile(outputPath, $"{name}<<{delimiter}{Environment.NewLine}{value}{Environment.NewLine}{delimiter}{Environment.NewLine}");
 }
 
-string OneLine(string value) =>
-    value.Replace("\r", " ", StringComparison.Ordinal)
-        .Replace("\n", " ", StringComparison.Ordinal);
+static void Log(string message) => Console.Error.WriteLine($"[ptr] {message}");
 
-void AppendFile(string path, string content) =>
+static string OneLine(string value) =>
+    value.Replace("\r", " ", StringComparison.Ordinal).Replace("\n", " ", StringComparison.Ordinal);
+
+static void AppendFile(string path, string content) =>
     File.AppendAllText(path, content, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
 
-string Env(string name, string fallback = "") =>
+static string Env(string name, string fallback = "") =>
     Environment.GetEnvironmentVariable(name) is { Length: > 0 } value ? value : fallback;
+
+sealed record Options(
+    string ResultsDir,
+    string Pattern,
+    string Runner,
+    string IfNoFilesFound,
+    bool DryRun,
+    Uri? CollectionUrl,
+    string Project,
+    string RunTitle,
+    string ClientId,
+    string TenantId,
+    string SetupSeconds)
+{
+    // Validates every input up front so configuration errors fail before any network call.
+    public static Options Read()
+    {
+        if (!bool.TryParse(Get("PTR_DRY_RUN", "false"), out var dryRun))
+        {
+            throw new ArgumentException("dry-run must be 'true' or 'false'.");
+        }
+
+        var ifNoFilesFound = Get("PTR_IF_NO_FILES_FOUND", "error").ToLowerInvariant();
+        if (ifNoFilesFound is not ("error" or "warn" or "ignore"))
+        {
+            throw new ArgumentException("if-no-files-found must be 'error', 'warn' or 'ignore'.");
+        }
+
+        var pattern = Get("PTR_PATTERN", "*.trx");
+        if (pattern.IndexOfAny(['/', '\\']) >= 0)
+        {
+            throw new ArgumentException("pattern must be a file name pattern such as '*.trx'; use results-dir for the folder.");
+        }
+
+        var project = Get("PTR_PROJECT").Trim();
+        var clientId = Get("PTR_CLIENT_ID").Trim();
+        var tenantId = Get("PTR_TENANT_ID").Trim();
+        Uri? collectionUrl = null;
+        if (!dryRun)
+        {
+            collectionUrl = ValidateCollectionUrl(Get("PTR_COLLECTION_URL").Trim());
+            if (project.Length == 0)
+            {
+                throw new ArgumentException("project is required unless dry-run is 'true'.");
+            }
+            if (Get("ADO_ACCESS_TOKEN").Length == 0)
+            {
+                if (!Guid.TryParse(clientId, out _))
+                {
+                    throw new ArgumentException("client-id must be the Entra application (client) ID that has a federated credential for this repository.");
+                }
+                if (!Guid.TryParse(tenantId, out _))
+                {
+                    throw new ArgumentException("tenant-id must be the Entra tenant ID (a GUID).");
+                }
+            }
+        }
+
+        var runTitle = Get("PTR_RUN_TITLE").Trim();
+        if (runTitle.Length == 0)
+        {
+            runTitle = $"GitHub {Get("GITHUB_REPOSITORY", "local")} run {Get("GITHUB_RUN_ID", "0")}";
+        }
+
+        return new Options(
+            Path.GetFullPath(Get("PTR_RESULTS_DIR", ".")),
+            pattern,
+            NormalizeRunner(Get("PTR_TEST_RUNNER", "VSTest")),
+            ifNoFilesFound,
+            dryRun,
+            collectionUrl,
+            project,
+            runTitle,
+            clientId,
+            tenantId,
+            Get("PTR_SETUP_SECONDS", "0.0"));
+    }
+
+    static string NormalizeRunner(string value) =>
+        value.Trim().ToUpperInvariant() switch
+        {
+            "VSTEST" or "TRX" => "VSTest",
+            "JUNIT" => "JUnit",
+            "NUNIT" => "NUnit",
+            "XUNIT" => "XUnit",
+            "CTEST" => "CTest",
+            _ => throw new ArgumentException($"Unsupported test-runner '{value}'. Use VSTest, JUnit, NUnit, XUnit or CTest."),
+        };
+
+    static Uri ValidateCollectionUrl(string value)
+    {
+        if (!Uri.TryCreate(value, UriKind.Absolute, out var uri)
+            || uri.Scheme != Uri.UriSchemeHttps
+            || !string.IsNullOrEmpty(uri.UserInfo)
+            || !uri.IsDefaultPort)
+        {
+            throw new ArgumentException("collection-url must be an Azure DevOps Services HTTPS URL without user information or a custom port.");
+        }
+
+        var host = uri.DnsSafeHost;
+        const string legacySuffix = ".visualstudio.com";
+        var isDevAzure = host.Equals("dev.azure.com", StringComparison.OrdinalIgnoreCase);
+        var isLegacy = host.EndsWith(legacySuffix, StringComparison.OrdinalIgnoreCase)
+            && host.Length > legacySuffix.Length
+            && !host[..^legacySuffix.Length].Contains('.', StringComparison.Ordinal);
+        if (!isDevAzure && !isLegacy)
+        {
+            throw new ArgumentException("collection-url host must be dev.azure.com or <organization>.visualstudio.com.");
+        }
+        if (isDevAzure && uri.AbsolutePath.Trim('/').Length == 0)
+        {
+            throw new ArgumentException("collection-url must include the organization, e.g. https://dev.azure.com/<organization>.");
+        }
+        return uri;
+    }
+
+    static string Get(string name, string fallback = "") =>
+        Environment.GetEnvironmentVariable(name) is { Length: > 0 } value ? value : fallback;
+}
 
 sealed class GitHubTraceListener : ConsoleTraceListener
 {
@@ -462,11 +632,4 @@ static class WorkflowCommand
     }
 }
 
-sealed record PublishedRun(
-    int Id,
-    string State,
-    int TotalTests,
-    int PassedTests,
-    int NotApplicableTests,
-    string Comment,
-    string Url);
+sealed record PublishedRun(int Id, string State, int TotalTests, int PassedTests, int NotApplicableTests, string Url);
