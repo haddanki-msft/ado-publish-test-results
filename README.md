@@ -86,6 +86,10 @@ Use a short-lived token with the narrowest scope. The token is masked in logs.
   run, commit and runner, and links back to the workflow run.
 - Requests to Azure DevOps use the User-Agent
   `GitHubActions-TestPublisher/<version>`.
+- Before publishing, the action checks that the token is accepted and the project is
+  visible, so a wrong token, organization or project fails with a specific error.
+- When Azure DevOps rejects a request with HTTP 403, or Ta fails to create a run, the
+  error explains why instead of only reporting that no run was published.
 - Ta library warnings and errors appear as workflow annotations.
 - The job summary lists the parsed results and links to each published run.
 - GitHub OIDC and Entra requests are retried on network errors, HTTP 429 and HTTP 5xx.
@@ -134,6 +138,11 @@ repository's default branch and fails before publishing when its version is unsu
 | `AADSTS70021` / `AADSTS700213` | The federated credential subject does not match the repository, branch or environment. |
 | `AADSTS53003` | Conditional Access blocks the token. Use an allowed tenant or `ADO_ACCESS_TOKEN`. |
 | `No files matched` | Check `results-dir` and `pattern`, or set `if-no-files-found`. |
+| `rejected the access token (HTTP 401)` | Check `client-id` and `tenant-id`, add the service principal to the organization, or refresh `ADO_ACCESS_TOKEN`. |
+| `Could not connect to an Azure DevOps organization` | Check `collection-url`. |
+| `Project '...' was not found` | Check `project` and the identity's access to it. |
+| `forbidden to use this Azure DevOps API` | Grant the identity access to the project, including `Create test runs`. |
+| `not enabled for this Azure DevOps organization` | GitHub publishing is turned off for the organization. Contact its administrator. |
 | `The parser returned no test run data` | `test-runner` does not match the file format. |
 | `is no longer supported` / `is blocked` | Pin a newer commit SHA of this action. |
 

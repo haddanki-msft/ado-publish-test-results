@@ -16,8 +16,10 @@ using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
+using Microsoft.TeamFoundation.Core.WebApi;
 using Microsoft.TeamFoundation.TestClient.PublishTestResults;
 using Microsoft.TeamFoundation.TestManagement.WebApi;
+using Microsoft.VisualStudio.Services.Common;
 using Microsoft.VisualStudio.Services.OAuth;
 using Microsoft.VisualStudio.Services.WebApi;
 
@@ -172,9 +174,17 @@ async Task<List<PublishedRun>> PublishAsync(
     var settings = VssClientHttpRequestSettings.Default.Clone();
     settings.UserAgent.Add(new ProductInfoHeaderValue("GitHubActions-TestPublisher", ActionVersion));
 
-    using var connection = new VssConnection(options.CollectionUrl!, new VssOAuthAccessTokenCredential(token), settings);
+    // Ta swallows publish exceptions, so 403s are recorded from the HTTP pipeline instead.
+    var forbidden = new ForbiddenResponseRecorder();
+    using var connection = new VssConnection(
+        options.CollectionUrl!,
+        new VssHttpMessageHandler(new VssOAuthAccessTokenCredential(token), settings),
+        [forbidden]);
+    await VerifyAccessAsync(connection, forbidden, options, cancellationToken);
+
     using var publisher = new TestRunPublisher(connection, trace);
     var stopwatch = Stopwatch.StartNew();
+    forbidden.Reset();
     var runs = await publisher.PublishTestRunDataAsync(
         context,
         options.Project,
@@ -184,7 +194,13 @@ async Task<List<PublishedRun>> PublishAsync(
     Log($"Published {runs?.Count ?? 0} run(s) in {stopwatch.Elapsed.TotalSeconds:F1}s.");
     if (runs is null || runs.Count == 0)
     {
-        throw new InvalidOperationException("Azure DevOps did not create a test run.");
+        throw new InvalidOperationException(forbidden.Last is { } denied
+            ? $"No test run was published. {AccessErrors.DescribeForbidden(denied, options.Project)}"
+            : AccessErrors.NoRunPublished(trace.LastPublishFailure));
+    }
+    if (forbidden.Last is { } partiallyDenied)
+    {
+        WorkflowCommand.Write("warning", $"Test results were published, but a request was rejected. {AccessErrors.DescribeForbidden(partiallyDenied, options.Project)}");
     }
 
     var client = connection.GetClient<TestManagementHttpClient>();
@@ -194,13 +210,15 @@ async Task<List<PublishedRun>> PublishAsync(
     {
         // RunCreateModel.Comment is read-only in Ta, so the GitHub identity is stamped after creation.
         // The run already exists at this point, so a failure here must not fail the step.
+        forbidden.Reset();
         try
         {
             await client.UpdateTestRunAsync(new RunUpdateModel(comment: origin), options.Project, run.Id, cancellationToken: cancellationToken);
         }
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
-            WorkflowCommand.Write("warning", $"Run {run.Id} was published, but recording its GitHub origin failed: {exception.Message}");
+            var reason = forbidden.Last is { } denied ? AccessErrors.DescribeForbidden(denied, options.Project) : exception.Message;
+            WorkflowCommand.Write("warning", $"Run {run.Id} was published, but recording its GitHub origin failed: {reason}");
         }
 
         var published = await client.GetTestRunByIdAsync(options.Project, run.Id, cancellationToken: cancellationToken);
@@ -214,6 +232,39 @@ async Task<List<PublishedRun>> PublishAsync(
             url));
     }
     return publishedRuns;
+}
+
+// Fails before publishing with an actionable message when the token, organization or project is wrong.
+static async Task VerifyAccessAsync(
+    VssConnection connection,
+    ForbiddenResponseRecorder forbidden,
+    Options options,
+    CancellationToken cancellationToken)
+{
+    forbidden.Reset();
+    try
+    {
+        await connection.ConnectAsync(cancellationToken);
+    }
+    catch (Exception exception) when (exception is not OperationCanceledException)
+    {
+        throw forbidden.Last is { } denied
+            ? new InvalidOperationException(AccessErrors.DescribeForbidden(denied, options.Project), exception)
+            : AccessErrors.DescribeConnectFailure(exception, options.CollectionUrl!);
+    }
+    Log($"Connected as {connection.AuthorizedIdentity?.DisplayName ?? "an unknown identity"}.");
+
+    forbidden.Reset();
+    try
+    {
+        await connection.GetClient<ProjectHttpClient>().GetProject(options.Project);
+    }
+    catch (Exception exception) when (exception is not OperationCanceledException)
+    {
+        throw forbidden.Last is { } denied
+            ? new InvalidOperationException(AccessErrors.DescribeForbidden(denied, options.Project), exception)
+            : AccessErrors.DescribeProjectFailure(exception, options.Project);
+    }
 }
 
 async Task<string> GetAdoTokenAsync(string clientId, string tenantId, CancellationToken cancellationToken)
@@ -593,12 +644,22 @@ sealed record Options(
 
 sealed class GitHubTraceListener : ConsoleTraceListener
 {
+    const string PublishFailurePrefix = "Failed to publish test results:";
+
     public GitHubTraceListener() : base(useErrorStream: true) { }
+
+    // Ta logs publish failures as a trace warning and returns no runs, so the reason is only visible here.
+    public string? LastPublishFailure { get; private set; }
 
     public override void TraceEvent(TraceEventCache? eventCache, string source, TraceEventType eventType, int id, string? message)
     {
         if (eventType is TraceEventType.Warning or TraceEventType.Error or TraceEventType.Critical)
         {
+            var index = message?.IndexOf(PublishFailurePrefix, StringComparison.Ordinal) ?? -1;
+            if (index >= 0)
+            {
+                LastPublishFailure = message![(index + PublishFailurePrefix.Length)..].Trim().TrimEnd('.');
+            }
             WorkflowCommand.Write(eventType == TraceEventType.Warning ? "warning" : "error", message ?? string.Empty);
         }
         else
@@ -633,3 +694,116 @@ static class WorkflowCommand
 }
 
 sealed record PublishedRun(int Id, string State, int TotalTests, int PassedTests, int NotApplicableTests, string Url);
+
+static class AccessErrors
+{
+    // Returned by the TCM feature gate when GitHub publishing is disabled for the organization.
+    const string GitHubPublisherDisabledTypeKey = "GitHubTestPublisherDisabledException";
+
+    public static Exception DescribeConnectFailure(Exception exception, Uri collectionUrl) =>
+        exception is VssUnauthorizedException
+            ? Unauthorized(exception)
+            : new InvalidOperationException(
+                $"Could not connect to an Azure DevOps organization at '{collectionUrl}'. Check collection-url. {Detail(exception)}",
+                exception);
+
+    public static Exception DescribeProjectFailure(Exception exception, string project) => exception switch
+    {
+        VssUnauthorizedException => Unauthorized(exception),
+        ProjectDoesNotExistWithNameException or ProjectDoesNotExistException
+            or VssServiceResponseException { HttpStatusCode: HttpStatusCode.NotFound } =>
+            new InvalidOperationException(
+                $"Project '{project}' was not found or is not visible to this identity. Check the project input and the identity's project access.",
+                exception),
+        _ => new InvalidOperationException($"Could not read project '{project}'. {Detail(exception)}", exception),
+    };
+
+    public static string NoRunPublished(string? publishFailure) =>
+        string.IsNullOrWhiteSpace(publishFailure)
+            ? "Azure DevOps did not create a test run."
+            : $"Azure DevOps did not create a test run: {publishFailure}";
+
+    // The TCM feature gate and missing permissions both return 403; the gate is identified by its typeKey.
+    public static string DescribeForbidden(ForbiddenResponse denied, string project)
+    {
+        var source = $"HTTP 403 from {denied.Method} {denied.Path}";
+        if (string.Equals(denied.TypeKey, GitHubPublisherDisabledTypeKey, StringComparison.Ordinal))
+        {
+            return $"Publishing test results from GitHub Actions is not enabled for this Azure DevOps organization ({source}). Contact your Azure DevOps administrator.";
+        }
+
+        var server = string.IsNullOrWhiteSpace(denied.Message) ? string.Empty : $" Server message: {denied.Message.Replace('\r', ' ').Replace('\n', ' ').Trim()}";
+        return $"The identity is forbidden to use this Azure DevOps API ({source}). Grant it access to project '{project}', including the 'Create test runs' permission (Contributors have it by default).{server}";
+    }
+
+    static InvalidOperationException Unauthorized(Exception exception) =>
+        new("Azure DevOps rejected the access token (HTTP 401). Check client-id and tenant-id and that the application's service principal is added to the Azure DevOps organization, or that ADO_ACCESS_TOKEN has not expired.",
+            exception);
+
+    static string Detail(Exception exception) =>
+        (exception.InnerException is null ? exception.Message : $"{exception.Message} {exception.InnerException.Message}").Trim();
+}
+
+sealed record ForbiddenResponse(string Method, string Path, string? TypeKey, string? Message);
+
+// Records the most recent 403 so callers can explain it even when the library swallows the exception.
+// Only the method and path are kept; the query string is dropped.
+sealed class ForbiddenResponseRecorder : DelegatingHandler
+{
+    ForbiddenResponse? last;
+
+    public ForbiddenResponse? Last => Volatile.Read(ref last);
+
+    public void Reset() => Volatile.Write(ref last, null);
+
+    protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        var response = await base.SendAsync(request, cancellationToken);
+        if (response.StatusCode == HttpStatusCode.Forbidden)
+        {
+            var (typeKey, message) = await ReadErrorAsync(response, cancellationToken);
+            Volatile.Write(ref last, new ForbiddenResponse(
+                request.Method.Method,
+                request.RequestUri?.AbsolutePath ?? string.Empty,
+                typeKey,
+                message));
+        }
+        return response;
+    }
+
+    static async Task<(string? TypeKey, string? Message)> ReadErrorAsync(HttpResponseMessage response, CancellationToken cancellationToken)
+    {
+        try
+        {
+            // Buffer the body so the VSS client can still read it to build its exception.
+            await response.Content.LoadIntoBufferAsync(cancellationToken);
+            using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync(cancellationToken));
+            if (json.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                return (null, null);
+            }
+
+            string? typeKey = null, message = null;
+            foreach (var property in json.RootElement.EnumerateObject())
+            {
+                if (property.Value.ValueKind != JsonValueKind.String)
+                {
+                    continue;
+                }
+                if (string.Equals(property.Name, "typeKey", StringComparison.OrdinalIgnoreCase))
+                {
+                    typeKey = property.Value.GetString();
+                }
+                else if (string.Equals(property.Name, "message", StringComparison.OrdinalIgnoreCase))
+                {
+                    message = property.Value.GetString();
+                }
+            }
+            return (typeKey, message);
+        }
+        catch (Exception exception) when (exception is JsonException or HttpRequestException or IOException)
+        {
+            return (null, null);
+        }
+    }
+}
