@@ -6,38 +6,44 @@ branding:
   color: 'blue'
 inputs:
   results-dir:
-    description: 'Folder to search for result files.'
+    description: 'Folder searched recursively for result files.'
     default: '.'
   pattern:
-    description: 'File name pattern, e.g. *.trx or TEST-*.xml.'
+    description: 'File name pattern, such as *.trx or TEST-*.xml. Use results-dir for the folder.'
     default: '*.trx'
   test-runner:
-    description: 'VSTest, JUnit, NUnit, XUnit or CTest.'
+    description: 'Result format: VSTest (TRX), JUnit, NUnit, XUnit or CTest.'
     default: 'VSTest'
+  if-no-files-found:
+    description: 'What to do when no result files match: error, warn or ignore.'
+    default: 'error'
   collection-url:
-    description: 'Azure DevOps organization URL.'
+    description: 'Azure DevOps organization URL, such as https://dev.azure.com/contoso. Required unless dry-run is true.'
     required: false
   project:
-    description: 'Azure DevOps project.'
+    description: 'Azure DevOps project name. Required unless dry-run is true.'
     required: false
   run-title:
-    description: 'Test run title.'
+    description: 'Test run title. Defaults to "GitHub <repository> run <run ID>".'
     required: false
   client-id:
-    description: 'Entra app (client) ID with a federated credential for this repo. Enables publishing.'
+    description: 'Entra application (client) ID with a federated credential for this repository. Required unless ADO_ACCESS_TOKEN is set.'
     required: false
   tenant-id:
-    description: 'Entra tenant ID.'
+    description: 'Entra tenant ID. Required unless ADO_ACCESS_TOKEN is set.'
     required: false
   dry-run:
-    description: 'Parse only; do not call Azure DevOps.'
+    description: 'Parse the result files without calling Azure DevOps.'
     default: 'false'
 outputs:
+  run-id:
+    description: 'ID of the first published Azure DevOps test run.'
+    value: ${{ steps.publish.outputs.run-id }}
   run-url:
-    description: 'URL of the first published run.'
+    description: 'URL of the first published Azure DevOps test run.'
     value: ${{ steps.publish.outputs.run-url }}
   setup-seconds:
-    description: 'Seconds spent restoring the NuGet package and compiling.'
+    description: 'Seconds spent restoring the NuGet packages and compiling.'
     value: ${{ steps.publish.outputs.setup-seconds }}
 runs:
   using: 'composite'
@@ -103,6 +109,7 @@ runs:
         PTR_RESULTS_DIR: ${{ inputs.results-dir }}
         PTR_PATTERN: ${{ inputs.pattern }}
         PTR_TEST_RUNNER: ${{ inputs.test-runner }}
+        PTR_IF_NO_FILES_FOUND: ${{ inputs.if-no-files-found }}
         PTR_COLLECTION_URL: ${{ inputs.collection-url }}
         PTR_PROJECT: ${{ inputs.project }}
         PTR_RUN_TITLE: ${{ inputs.run-title }}
