@@ -24,11 +24,11 @@ inputs:
     description: 'Test run title.'
     required: false
   client-id:
-    description: 'Entra app (client) ID with a federated credential for this repo. Required unless ADO_ACCESS_TOKEN is supplied.'
-    required: false
+    description: 'Entra app (client) ID with a federated credential for this repo.'
+    required: true
   tenant-id:
-    description: 'Entra tenant ID. Required unless ADO_ACCESS_TOKEN is supplied.'
-    required: false
+    description: 'Entra tenant ID.'
+    required: true
 outputs:
   run-url:
     description: 'URL of the first published run.'

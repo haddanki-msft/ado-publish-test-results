@@ -35,7 +35,6 @@ async Task<int> RunAsync()
     var runner = NormalizeRunner(Env("PTR_TEST_RUNNER", "VSTest"));
     var runName = Env("PTR_RUN_TITLE", $"GitHub {Env("GITHUB_REPOSITORY", "local")} run {Env("GITHUB_RUN_ID", "0")}");
     var setupSeconds = Env("PTR_SETUP_SECONDS", "0.0");
-    var token = Env("ADO_ACCESS_TOKEN");
     var collectionUrl = ValidateCollectionUrl(Env("PTR_COLLECTION_URL"));
     var project = Env("PTR_PROJECT");
 
@@ -44,10 +43,7 @@ async Task<int> RunAsync()
         throw new ArgumentException("project is required.");
     }
 
-    if (string.IsNullOrEmpty(token))
-    {
-        token = await GetAdoTokenAsync(Env("PTR_CLIENT_ID"), Env("PTR_TENANT_ID"));
-    }
+    var token = await GetAdoTokenAsync(Env("PTR_CLIENT_ID"), Env("PTR_TENANT_ID"));
     WorkflowCommand.Write("add-mask", token);
 
     var processingStopwatch = Stopwatch.StartNew();

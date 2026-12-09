@@ -39,10 +39,9 @@ steps:
       tenant-id: ${{ vars.ADO_TENANT_ID }}
 ```
 
-The action always publishes results. `collection-url` and `project` are required.
-`client-id` and `tenant-id` are required for OIDC authentication; they can be
-omitted when an existing Azure DevOps access token is supplied through the
-`ADO_ACCESS_TOKEN` environment variable.
+The action always publishes results. `collection-url`, `project`, `client-id`, and
+`tenant-id` are required; the action authenticates to Azure DevOps only through
+GitHub OIDC.
 
 See the complete [sample consumer workflow](https://github.com/microsoft/ado-gh-test-action-repo/blob/main/.github/workflows/verify-publish-test-results.yml)
 for test execution, OIDC permissions, and publishing configuration. It generates
