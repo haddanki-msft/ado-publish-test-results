@@ -33,31 +33,22 @@ async Task<int> RunAsync()
     var resultsDir = Path.GetFullPath(Env("PTR_RESULTS_DIR", "."));
     var pattern = Env("PTR_PATTERN", "*.trx");
     var runner = NormalizeRunner(Env("PTR_TEST_RUNNER", "VSTest"));
-    if (!bool.TryParse(Env("PTR_DRY_RUN", "false"), out var dryRun))
-    {
-        throw new ArgumentException("dry-run must be 'true' or 'false'.");
-    }
-
     var runName = Env("PTR_RUN_TITLE", $"GitHub {Env("GITHUB_REPOSITORY", "local")} run {Env("GITHUB_RUN_ID", "0")}");
     var setupSeconds = Env("PTR_SETUP_SECONDS", "0.0");
     var token = Env("ADO_ACCESS_TOKEN");
-    Uri? collectionUrl = null;
+    var collectionUrl = ValidateCollectionUrl(Env("PTR_COLLECTION_URL"));
     var project = Env("PTR_PROJECT");
 
-    if (!dryRun)
+    if (string.IsNullOrWhiteSpace(project))
     {
-        collectionUrl = ValidateCollectionUrl(Env("PTR_COLLECTION_URL"));
-        if (string.IsNullOrWhiteSpace(project))
-        {
-            throw new ArgumentException("project is required unless dry-run is true.");
-        }
-
-        if (string.IsNullOrEmpty(token))
-        {
-            token = await GetAdoTokenAsync(Env("PTR_CLIENT_ID"), Env("PTR_TENANT_ID"));
-        }
-        WorkflowCommand.Write("add-mask", token);
+        throw new ArgumentException("project is required.");
     }
+
+    if (string.IsNullOrEmpty(token))
+    {
+        token = await GetAdoTokenAsync(Env("PTR_CLIENT_ID"), Env("PTR_TENANT_ID"));
+    }
+    WorkflowCommand.Write("add-mask", token);
 
     var processingStopwatch = Stopwatch.StartNew();
     var taAssembly = typeof(TestRunPublisher).Assembly;
@@ -104,57 +95,53 @@ async Task<int> RunAsync()
 
     var publishedRuns = new List<PublishedRun>();
     var exitCode = 0;
-    if (!dryRun)
+    var settings = VssClientHttpRequestSettings.Default.Clone();
+    settings.UserAgent.Add(
+        new ProductInfoHeaderValue("GitHubActions-TestPublisher", "1.0"));
+
+    using var connection = new VssConnection(
+        collectionUrl,
+        new VssOAuthAccessTokenCredential(token),
+        settings);
+    using var publisher = new TestRunPublisher(connection, trace);
+    var publishStopwatch = Stopwatch.StartNew();
+    var runs = await publisher.PublishTestRunDataAsync(
+        context,
+        project,
+        runData,
+        new PublishOptions { IsAddTestRunAttachments = true },
+        CancellationToken.None);
+    Console.Error.WriteLine($"[ptr] published {runs?.Count ?? 0} run(s) in {publishStopwatch.Elapsed.TotalSeconds:F1}s.");
+    if (runs is null || runs.Count == 0)
     {
-        var settings = VssClientHttpRequestSettings.Default.Clone();
-        settings.UserAgent.Add(
-            new ProductInfoHeaderValue("GitHubActions-TestPublisher", "1.0"));
+        throw new InvalidOperationException("No test run was published.");
+    }
 
-        using var connection = new VssConnection(
-            collectionUrl!,
-            new VssOAuthAccessTokenCredential(token),
-            settings);
-        using var publisher = new TestRunPublisher(connection, trace);
-        var publishStopwatch = Stopwatch.StartNew();
-        var runs = await publisher.PublishTestRunDataAsync(
-            context,
-            project,
-            runData,
-            new PublishOptions { IsAddTestRunAttachments = true },
-            CancellationToken.None);
-        Console.Error.WriteLine($"[ptr] published {runs?.Count ?? 0} run(s) in {publishStopwatch.Elapsed.TotalSeconds:F1}s.");
-        if (runs is null || runs.Count == 0)
+    var client = connection.GetClient<TestManagementHttpClient>();
+    var origin = BuildOrigin();
+    foreach (var run in runs)
+    {
+        // RunCreateModel.Comment is read-only in Ta, so stamp the GitHub identity after creation.
+        await client.UpdateTestRunAsync(new RunUpdateModel(comment: origin), project, run.Id);
+        var published = await client.GetTestRunByIdAsync(project, run.Id);
+        var url = $"{collectionUrl.AbsoluteUri.TrimEnd('/')}/{Uri.EscapeDataString(project)}/_testManagement/runs?runId={published.Id}&_a=runCharts";
+        publishedRuns.Add(new PublishedRun(
+            published.Id,
+            published.State,
+            published.TotalTests,
+            published.PassedTests,
+            published.NotApplicableTests,
+            published.Comment,
+            url));
+        if (published.TotalTests != published.PassedTests + published.NotApplicableTests)
         {
-            throw new InvalidOperationException("No test run was published.");
-        }
-
-        var client = connection.GetClient<TestManagementHttpClient>();
-        var origin = BuildOrigin();
-        foreach (var run in runs)
-        {
-            // RunCreateModel.Comment is read-only in Ta, so stamp the GitHub identity after creation.
-            await client.UpdateTestRunAsync(new RunUpdateModel(comment: origin), project, run.Id);
-            var published = await client.GetTestRunByIdAsync(project, run.Id);
-            var url = $"{collectionUrl!.AbsoluteUri.TrimEnd('/')}/{Uri.EscapeDataString(project)}/_testManagement/runs?runId={published.Id}&_a=runCharts";
-            publishedRuns.Add(new PublishedRun(
-                published.Id,
-                published.State,
-                published.TotalTests,
-                published.PassedTests,
-                published.NotApplicableTests,
-                published.Comment,
-                url));
-            if (published.TotalTests != published.PassedTests + published.NotApplicableTests)
-            {
-                exitCode = 2;
-            }
+            exitCode = 2;
         }
     }
 
     processingStopwatch.Stop();
-    var processingLabel = dryRun ? "parse" : "parse + publish";
     var processingSeconds = processingStopwatch.Elapsed.TotalSeconds;
-    Console.Error.WriteLine($"[ptr] {processingLabel} took {processingSeconds:F1}s");
+    Console.Error.WriteLine($"[ptr] parse + publish took {processingSeconds:F1}s");
 
     var summary = new
     {
@@ -162,7 +149,6 @@ async Task<int> RunAsync()
         runner,
         taPackageVersion,
         parsedResults = parsed,
-        dryRun,
         runs = publishedRuns,
         hasFailures = exitCode == 2,
     };
@@ -174,7 +160,7 @@ async Task<int> RunAsync()
     {
         WriteOutput("run-url", publishedRuns[0].Url);
     }
-    WriteSummary(runner, parsed, taPackageVersion, setupSeconds, processingLabel, processingSeconds, publishedRuns);
+    WriteSummary(runner, parsed, taPackageVersion, setupSeconds, processingSeconds, publishedRuns);
 
     if (exitCode == 2)
     {
@@ -310,7 +296,6 @@ void WriteSummary(
     int parsed,
     string packageVersion,
     string setupSeconds,
-    string processingLabel,
     double processingSeconds,
     IReadOnlyList<PublishedRun> runs)
 {
@@ -326,7 +311,7 @@ void WriteSummary(
         $"- Runner: {OneLine(Env("RUNNER_OS", Environment.OSVersion.Platform.ToString()))}-{OneLine(Env("RUNNER_ARCH", RuntimeInformation.ProcessArchitecture.ToString()))}",
         $"- Ta NuGet package: {OneLine(packageVersion)}",
         $"- Parsed results: {parsed} ({OneLine(runner)})",
-        $"- NuGet restore + compile: {OneLine(setupSeconds)}s; {processingLabel}: {processingSeconds:F1}s",
+        $"- NuGet restore + compile: {OneLine(setupSeconds)}s; parse + publish: {processingSeconds:F1}s",
     };
     lines.AddRange(runs.Select(run =>
         $"- ADO run [{run.Id}]({run.Url}): {OneLine(run.State)}, {run.PassedTests}/{run.TotalTests} passed"));

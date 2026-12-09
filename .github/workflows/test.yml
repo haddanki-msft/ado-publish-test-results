@@ -1,7 +1,7 @@
 name: test
 
-# Dry-runs the action on all three OSes. Set the ADO_CLIENT_ID / ADO_TENANT_ID repository
-# variables (Entra app with a federated credential for this repo) to publish for real.
+# Builds the publisher on all three OSes. Configured non-PR runs also publish
+# samples using an Entra app with a federated credential for this repo.
 
 on:
   push:
@@ -24,20 +24,31 @@ jobs:
       contents: read
       id-token: write
     env:
-      CAN_PUBLISH: ${{ vars.ADO_CLIENT_ID != '' && github.event_name != 'pull_request' }}
+      CAN_PUBLISH: ${{ vars.ADO_CLIENT_ID != '' && vars.ADO_TENANT_ID != '' && vars.ADO_COLLECTION_URL != '' && vars.ADO_PROJECT != '' && github.event_name != 'pull_request' }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
 
+      - name: Set up .NET for build-only validation
+        if: env.CAN_PUBLISH != 'true'
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Build publisher
+        if: env.CAN_PUBLISH != 'true'
+        shell: pwsh
+        run: dotnet build publish.cs
+
       - name: TRX
         id: trx
+        if: env.CAN_PUBLISH == 'true'
         uses: ./
         with:
           results-dir: samples
           pattern: '*.trx'
           test-runner: VSTest
-          dry-run: ${{ env.CAN_PUBLISH != 'true' }}
           collection-url: ${{ vars.ADO_COLLECTION_URL }}
           project: ${{ vars.ADO_PROJECT }}
           client-id: ${{ vars.ADO_CLIENT_ID }}
@@ -45,18 +56,19 @@ jobs:
 
       - name: JUnit
         id: junit
+        if: env.CAN_PUBLISH == 'true'
         uses: ./
         with:
           results-dir: samples
           pattern: 'TEST-*.xml'
           test-runner: JUnit
-          dry-run: ${{ env.CAN_PUBLISH != 'true' }}
           collection-url: ${{ vars.ADO_COLLECTION_URL }}
           project: ${{ vars.ADO_PROJECT }}
           client-id: ${{ vars.ADO_CLIENT_ID }}
           tenant-id: ${{ vars.ADO_TENANT_ID }}
 
       - name: Report
+        if: env.CAN_PUBLISH == 'true'
         shell: bash
         run: |
           echo "Ta package: ${{ steps.trx.outputs.ta-package-version }}"

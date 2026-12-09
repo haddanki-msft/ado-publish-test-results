@@ -39,19 +39,21 @@ steps:
       tenant-id: ${{ vars.ADO_TENANT_ID }}
 ```
 
-Set `dry-run: 'true'` to parse results without authenticating to Azure DevOps or
-publishing a run. The default is `false`.
+The action always publishes results. `collection-url` and `project` are required.
+`client-id` and `tenant-id` are required for OIDC authentication; they can be
+omitted when an existing Azure DevOps access token is supplied through the
+`ADO_ACCESS_TOKEN` environment variable.
 
 See the complete [sample consumer workflow](https://github.com/microsoft/ado-gh-test-action-repo/blob/main/.github/workflows/verify-publish-test-results.yml)
 for test execution, OIDC permissions, and publishing configuration. It generates
 TRX from two xUnit tests and publishes to its configured Azure DevOps organization
-and project on pushes to `main` or manual runs on `main`; it is not a dry-run.
+and project on pushes to `main` or manual runs on `main`.
 
 ## Requirements
 
 - PowerShell 7 and .NET 10 or newer. The action installs .NET 10 when needed.
 - Network access to NuGet, GitHub OIDC, Entra ID, and Azure DevOps for publishing.
-- For live publishing, an Entra federated credential matching the **consumer**
+- For OIDC authentication, an Entra federated credential matching the **consumer**
   repository and branch, plus Azure DevOps project permissions for the application's
   service principal. No client secret or separate `azure/login` step is required.
 - While this repository is private, enable **Settings > Actions > General >
