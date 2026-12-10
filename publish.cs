@@ -11,6 +11,7 @@ using System.Net.Http.Headers;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using Microsoft.TeamFoundation.TestClient.PublishTestResults;
 using Microsoft.TeamFoundation.TestManagement.WebApi;
@@ -148,7 +149,12 @@ async Task<int> RunAsync()
         runs = publishedRuns,
         hasFailures = exitCode == 2,
     };
-    Console.WriteLine(JsonSerializer.Serialize(summary, new JsonSerializerOptions { WriteIndented = true }));
+    Console.WriteLine(JsonSerializer.Serialize(summary, new JsonSerializerOptions
+    {
+        WriteIndented = true,
+        // Keep URLs copyable from the log (default escaping turns '&' into \u0026).
+        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+    }));
 
     WriteOutput("setup-seconds", setupSeconds);
     WriteOutput("ta-package-version", taPackageVersion);
